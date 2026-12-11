@@ -10,7 +10,9 @@
 //! callback never panics on a poisoned lock.
 
 use std::sync::{Arc, Mutex};
+use std::task::Waker;
 
+use futures::task::AtomicWaker;
 use msquic::{Status, StatusCode};
 
 use crate::error::{ConnectionTerminal, SendTerminal};
@@ -141,16 +143,45 @@ pub(crate) fn commit_conn(slot: &ConnTerminalSlot) -> Option<ConnectionTerminal>
 /// callback and the send frontend hold a clone, so a peer/connection terminal is
 /// observable from `poll_ready`/`poll_finish` even with no send in flight. Never
 /// written into the connection terminal slot (the provisional stays send-scoped).
-pub(crate) type SendTerminalSlot = Arc<Mutex<Option<SendTerminal>>>;
+///
+/// The cell also records a graceful send-shutdown completion and the stream's
+/// `ShutdownComplete`, and wakes `poll_stopped` on every write. That waiter has
+/// its own waker slot because `poll_ready`/`poll_finish` wait on the ordered send
+/// channel instead.
+pub(crate) type SendTerminalSlot = Arc<SendTerminalCell>;
+
+#[derive(Debug, Default)]
+pub(crate) struct SendTerminalCell {
+    state: Mutex<SendSlotState>,
+    stopped_waker: AtomicWaker,
+}
+
+#[derive(Debug, Default)]
+struct SendSlotState {
+    winner: Option<SendTerminal>,
+    /// msquic reported a graceful `SendShutdownComplete`, which it only does
+    /// after the peer acknowledged all data and the FIN.
+    finished: bool,
+    /// The stream reached `ShutdownComplete`.
+    shut_down: bool,
+}
+
+/// What `poll_stopped` resolves from: a non-consuming copy of the send slot.
+#[derive(Debug)]
+pub(crate) struct SendStopSnapshot {
+    pub(crate) winner: Option<SendTerminal>,
+    pub(crate) finished: bool,
+    pub(crate) shut_down: bool,
+}
 
 /// Create a fresh, empty send-terminal slot.
 pub(crate) fn new_send_terminal_slot() -> SendTerminalSlot {
-    Arc::new(Mutex::new(None))
+    Arc::new(SendTerminalCell::default())
 }
 
 /// Read the current sticky send winner (poison-safe clone; `None` if unset).
 pub(crate) fn load_winner(slot: &SendTerminalSlot) -> Option<SendTerminal> {
-    lock_recover(slot).clone()
+    lock_recover(&slot.state).winner.clone()
 }
 
 /// First-writer publish of a local send-terminal candidate, returning whichever
@@ -163,17 +194,17 @@ pub(crate) fn load_winner(slot: &SendTerminalSlot) -> Option<SendTerminal> {
 /// into the same slot; whichever authoritative cause lands first wins, and the
 /// unobserved provisional marker never permanently masks it.
 pub(crate) fn publish_send(slot: &SendTerminalSlot, candidate: SendTerminal) -> SendTerminal {
-    let mut guard = lock_recover(slot);
-    match &*guard {
+    let mut guard = lock_recover(&slot.state);
+    let winner = match &guard.winner {
         // Empty slot: this candidate wins. Return it directly (no re-clone/unwrap).
         None => {
-            *guard = Some(candidate.clone());
+            guard.winner = Some(candidate.clone());
             candidate
         }
         Some(existing) => {
             if existing.is_provisional() && !candidate.is_provisional() {
                 // Refine the unobserved provisional marker to the authoritative cause.
-                *guard = Some(candidate.clone());
+                guard.winner = Some(candidate.clone());
                 candidate
             } else {
                 // First authoritative writer (or a provisional that cannot refine an
@@ -181,6 +212,35 @@ pub(crate) fn publish_send(slot: &SendTerminalSlot, candidate: SendTerminal) -> 
                 existing.clone()
             }
         }
+    };
+    drop(guard);
+    slot.stopped_waker.wake();
+    winner
+}
+
+/// Record msquic's graceful `SendShutdownComplete` and wake `poll_stopped`.
+pub(crate) fn mark_send_finished(slot: &SendTerminalSlot) {
+    lock_recover(&slot.state).finished = true;
+    slot.stopped_waker.wake();
+}
+
+/// Record the stream's `ShutdownComplete` and wake `poll_stopped`.
+pub(crate) fn mark_send_shut_down(slot: &SendTerminalSlot) {
+    lock_recover(&slot.state).shut_down = true;
+    slot.stopped_waker.wake();
+}
+
+/// Register `waker` for the next send-slot change, then read the slot.
+///
+/// Registering before the read means a change that lands after the read still
+/// wakes `waker`, because every writer updates the state before it wakes.
+pub(crate) fn watch_send_stopped(slot: &SendTerminalSlot, waker: &Waker) -> SendStopSnapshot {
+    slot.stopped_waker.register(waker);
+    let guard = lock_recover(&slot.state);
+    SendStopSnapshot {
+        winner: guard.winner.clone(),
+        finished: guard.finished,
+        shut_down: guard.shut_down,
     }
 }
 

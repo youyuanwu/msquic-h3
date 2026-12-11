@@ -27,8 +27,9 @@ mod terminal;
 pub(crate) use terminal::new_conn_terminal_slot;
 pub(crate) use terminal::{
     ConnTerminalSlot, ConnTerminalState, SendTerminalSlot, classify_conn_shutdown,
-    classify_transport, commit_conn, load_winner, new_send_terminal_slot, observe_conn_winner,
-    peek_conn_terminal, publish_send, record_conn_terminal,
+    classify_transport, commit_conn, load_winner, mark_send_finished, mark_send_shut_down,
+    new_send_terminal_slot, observe_conn_winner, peek_conn_terminal, publish_send,
+    record_conn_terminal, watch_send_stopped,
 };
 mod connection;
 #[cfg(test)]

@@ -58,6 +58,13 @@ robustness corrections plus test and packaging hardening.
 
 ### Added
 
+- **`quic::SendStream::poll_stopped`.** Implements the method that
+  hyperium/h3#404 adds (`h3` is patched to that commit until it is released). A
+  peer `STOP_SENDING` resolves it to `Ok(Some(code))` without a pending write; it
+  resolves to `Ok(None)` once a graceful finish is acknowledged, the stream is
+  reset locally, or the stream shuts down, and to an error when the connection is
+  lost. It does not consume send events, so `poll_ready` / `poll_finish` behave as
+  before.
 - **Configurable memory budgets (`H3Config`).** A new public `H3Config`
   (with `H3ConfigBuilder` and `ConfigError`) carries validated per-stream
   budgets — `max_send_bytes` (default 16 MiB), `max_recv_bytes` (default 1 MiB),
