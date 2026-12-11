@@ -34,7 +34,7 @@ path = "msquic-h3/src/lib.rs"
 msquic = { version = "2.5.1-beta", default-features = false }
 tracing = { version = "0.1", optional = true }
 bytes = "1"
-h3 = "0.0.8"
+h3 = "0.0.9"
 futures = { version = "0.3", default-features = false, features = ["std"]}
 
 [features]
@@ -78,7 +78,7 @@ criterion = { version = "0.8", features = ["html_reports"] }
 # Backend feature exposes h3's internal `proto::frame::Frame` / `WriteBuf` builders
 # so seam tests can construct a real data-carrying `WriteBuf<Bytes>` exactly as
 # h3's own frontend does. Dev-only: not enabled for the published library build.
-h3 = { version = "0.0.8", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 
 [[bench]]
 name = "send_copy"

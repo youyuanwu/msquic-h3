@@ -12,7 +12,8 @@ Post-`0.0.7` crate-review fixes. No breaking public API change: existing
 constructors and the adapter surface keep their signatures and behavior. This
 release does **add** an additive public configuration API (see **Added** —
 `H3Config` plus two `*_with_config` constructors); the additions are opt-in and
-existing call sites are unaffected. The remaining changes are behavioral/
+existing call sites are unaffected. It moves to `h3` 0.0.9 (see **Changed**),
+so callers need `h3` 0.0.9 as well. The remaining changes are behavioral/
 robustness corrections plus test and packaging hardening.
 
 ### Fixed
@@ -43,6 +44,8 @@ robustness corrections plus test and packaging hardening.
 
 ### Changed
 
+- **h3 0.0.9.** Depends on `h3` 0.0.9 instead of 0.0.8. The `h3::quic` traits
+  this crate implements come from `h3`, so callers must use `h3` 0.0.9 too.
 - **Hermetic default test suite.** The external `client_test_apache` smoke test
   (which reaches the public internet) is now `#[ignore]`d so the default suite is
   self-contained; run it explicitly with `--ignored` (MF-3).
