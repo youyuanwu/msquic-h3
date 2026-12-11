@@ -85,3 +85,7 @@ name = "send_copy"
 path = "msquic-h3/benches/send_copy.rs"
 harness = false                          # Criterion provides its own harness
 required-features = ["bench-internals"]  # bench needs the gated public entry point
+
+# `quic::SendStream::poll_stopped` from hyperium/h3#404, until it is released.
+[patch.crates-io]
+h3 = { git = "https://github.com/spotdemo4/h3", rev = "1e1280a9492dff2e44ad72a430b7944163cffdc8" }

@@ -32,8 +32,9 @@ use crate::error::{
 use crate::{
     CbClass, ConnHandle, ConnTerminalSlot, ForceShutdown, H3_INTERNAL_ERROR, H3Config, PoisonFlag,
     SendTerminalSlot, ShutdownSeam, classify_conn_shutdown, commit_conn, guard_callback,
-    internal_error_status, load_winner, lock_recover, new_send_terminal_slot, observe_conn_winner,
-    peek_conn_terminal, publish_send, record_conn_terminal, report_contained_panic,
+    internal_error_status, load_winner, lock_recover, mark_send_finished, mark_send_shut_down,
+    new_send_terminal_slot, observe_conn_winner, peek_conn_terminal, publish_send,
+    record_conn_terminal, report_contained_panic, watch_send_stopped,
 };
 
 #[cfg(test)]
@@ -925,6 +926,12 @@ pub(crate) fn stream_callback(ctx: &mut StreamSendCtx, ev: StreamEvent) -> Resul
         StreamEvent::SendShutdownComplete { graceful } => {
             // Graceful finish (or abort) completed: an ordinary send event on the
             // single ordered channel (MF-1), so finish-vs-terminal order holds.
+            // `poll_stopped` cannot read that channel without taking the event
+            // from `poll_finish`, so a graceful completion is also recorded in
+            // the send slot.
+            if graceful {
+                mark_send_finished(&ctx.send_terminal);
+            }
             if let Some(send) = ctx.send.as_ref() {
                 let _ = send.unbounded_send(SendEvent::FinishComplete { graceful });
             }
@@ -959,6 +966,7 @@ pub(crate) fn stream_callback(ctx: &mut StreamSendCtx, ev: StreamEvent) -> Resul
                 publish_recv_terminal(ctx, ReceiveEvent::Connection(reason.clone()));
                 publish_send(&ctx.send_terminal, SendTerminal::Connection(reason));
             }
+            mark_send_shut_down(&ctx.send_terminal);
             // close all channels
             ctx.receive.take();
             ctx.send.take();
@@ -1388,6 +1396,40 @@ impl<B: Buf> SendStream<B> for H3SendStream {
         }
     }
 
+    #[cfg_attr(
+        feature = "tracing",
+        tracing::instrument(skip_all, level = "trace", ret)
+    )]
+    fn poll_stopped(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        use std::task::Poll;
+        // Reads only the send slot, never the ordered send channel or the
+        // reducer, so a later `poll_ready` / `poll_finish` sees the same events
+        // (SF-2). The slot's dedicated waker leaves the channel waker to them.
+        let snapshot = watch_send_stopped(&self.sctx.send_terminal, cx.waker());
+        // Like `poll_finish`, a graceful finish that completed wins over a
+        // terminal published afterwards: the peer acknowledged everything.
+        if snapshot.finished {
+            return Poll::Ready(Ok(None));
+        }
+        match self.sctx.resolve_winner(snapshot.winner) {
+            Some(SendTerminal::Stopped(code)) => Poll::Ready(Ok(Some(code))),
+            // Our own reset closed the send side; the peer can no longer stop it.
+            Some(SendTerminal::LocalReset(_)) => Poll::Ready(Ok(None)),
+            // A provisional cancellation is never surfaced (MF-2); the reducer
+            // refines or finalizes it, so it counts as no winner here.
+            Some(SendTerminal::ProvisionalAbort) | None if snapshot.shut_down => {
+                Poll::Ready(Ok(None))
+            }
+            Some(SendTerminal::ProvisionalAbort) | None => Poll::Pending,
+            // Delivery point: commit (freeze) a connection cause before it is
+            // returned to h3.
+            Some(w) => Poll::Ready(Err(convert_send(self.sctx.commit_send_winner(w)))),
+        }
+    }
+
     fn send_id(&self) -> h3::quic::StreamId {
         // Cached at construction; no native query, so this never panics.
         self.sctx.id
@@ -1435,7 +1477,12 @@ impl SendStreamReceiveCtx {
     /// slot does not already hold an authoritative send-scope winner. Freezing is
     /// deferred to [`Self::commit_send_winner`] at the delivery point.
     fn resolve_terminal(&self) -> Option<SendTerminal> {
-        match load_winner(&self.send_terminal) {
+        self.resolve_winner(load_winner(&self.send_terminal))
+    }
+
+    /// [`Self::resolve_terminal`] for a send winner the caller already loaded.
+    fn resolve_winner(&self, winner: Option<SendTerminal>) -> Option<SendTerminal> {
+        match winner {
             Some(SendTerminal::Connection(fallback)) => Some(SendTerminal::Connection(
                 peek_conn_terminal(&self.conn_terminal).unwrap_or(fallback),
             )),
@@ -1633,6 +1680,13 @@ impl<B: Buf> SendStream<B> for H3Stream {
 
     fn reset(&mut self, reset_code: u64) {
         SendStream::<B>::reset(&mut self.send, reset_code);
+    }
+
+    fn poll_stopped(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Result<Option<u64>, StreamErrorIncoming>> {
+        SendStream::<B>::poll_stopped(&mut self.send, cx)
     }
 
     fn send_id(&self) -> h3::quic::StreamId {

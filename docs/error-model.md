@@ -148,9 +148,10 @@ per relevant scope:
   the connection's terminal reason. `record` is a first-writer with
   provisional→specific refinement; `observe` freezes the slot so no later write
   can change what a reader already saw.
-- The **send slot** (`SendTerminalSlot`, an `Arc<Mutex<Option<SendTerminal>>>`)
-  holds the send half's reason; `publish_send` is the first-writer with
-  provisional refinement.
+- The **send slot** (`SendTerminalSlot`, an `Arc<SendTerminalCell>`) holds the
+  send half's reason; `publish_send` is the first-writer with provisional
+  refinement. The cell also records a graceful send-shutdown completion and the
+  stream's `ShutdownComplete`, and carries the waker `poll_stopped` waits on.
 
 The subtle part is *when* the connection slot is frozen. Freezing must not happen
 while the slot is still empty, or a reader could latch an empty slot a moment

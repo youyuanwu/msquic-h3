@@ -150,6 +150,22 @@ context")` and a `TerminalWake` rather than dereferencing the null pointer.
 A non-consuming finish guard (`finish_started`) ensures that a `poll_ready` after
 a finish has started resolves from state without consuming the shared send channel.
 
+`poll_stopped` never reads the send channel either. It resolves from the send
+slot and waits on the slot's own waker, which every slot write wakes, so it does
+not take events from `poll_ready` / `poll_finish` or replace their waker:
+
+| Send slot | `poll_stopped` |
+| --- | --- |
+| graceful `SendShutdownComplete` recorded (msquic reports it after the peer acknowledged all data) | `Ok(None)` |
+| `Stopped(code)` (peer `STOP_SENDING`) | `Ok(Some(code))` |
+| `LocalReset` | `Ok(None)` |
+| `Connection`, `Failed`, or `Internal` | `Err`, committed like any other delivery |
+| empty or provisional, after the stream's `ShutdownComplete` | `Ok(None)` |
+| empty or provisional, otherwise | `Pending` |
+
+Rows are checked top to bottom, so a finish the peer acknowledged stays `Ok(None)`
+after a later connection close.
+
 ### A note on aggregate memory
 
 The `max_send_bytes` ceiling (default `16 MiB`) bounds a *single* `send_data`

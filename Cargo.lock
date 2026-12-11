@@ -341,8 +341,7 @@ dependencies = [
 [[package]]
 name = "h3"
 version = "0.0.9"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1f4e2c6a913fc1792a3f22d0e4b6f48378956aec17a6dc5a59b52c2e7138944e"
+source = "git+https://github.com/spotdemo4/h3?rev=1e1280a9492dff2e44ad72a430b7944163cffdc8#1e1280a9492dff2e44ad72a430b7944163cffdc8"
 dependencies = [
  "bytes",
  "fastrand",

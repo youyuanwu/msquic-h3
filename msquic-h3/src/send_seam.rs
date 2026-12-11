@@ -1651,3 +1651,247 @@ fn sc003_send_delivery_locks_identity_both_orderings() {
         ));
     }
 }
+
+// ── poll_stopped ──
+
+/// Counts how many times its waker was woken.
+#[derive(Debug, Default)]
+struct WakeCount(AtomicUsize);
+
+impl std::task::Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Relaxed);
+    }
+}
+
+impl WakeCount {
+    fn get(&self) -> usize {
+        self.0.load(Relaxed)
+    }
+}
+
+fn counting_waker() -> (Arc<WakeCount>, std::task::Waker) {
+    let count = Arc::new(WakeCount::default());
+    (count.clone(), std::task::Waker::from(count))
+}
+
+fn counting_stream() -> (CountingHandle, H3SendStream, StreamSendCtx) {
+    let h = CountingHandle::default();
+    let exec = Box::new(CountingExec::new(h.clone(), VecDeque::new()));
+    let (sctx, ctx) = test_send_ctx();
+    (h, H3SendStream::with_exec(exec, sctx), ctx)
+}
+
+/// Replay the native `SendComplete` for the oldest outstanding send.
+fn complete_send(h: &CountingHandle, ctx: &mut StreamSendCtx, cancelled: bool) {
+    let cc = h.client_ctx.lock().unwrap().pop_front().unwrap();
+    stream_callback(
+        ctx,
+        StreamEvent::SendComplete {
+            cancelled,
+            client_context: cc as *const c_void,
+        },
+    )
+    .unwrap();
+}
+
+/// A connection-caused stream `ShutdownComplete` for a peer application close.
+fn peer_application_close(ctx: &mut StreamSendCtx, code: u64) {
+    stream_callback(
+        ctx,
+        StreamEvent::ShutdownComplete {
+            connection_shutdown: true,
+            app_close_in_progress: false,
+            connection_shutdown_by_app: true,
+            connection_closed_remotely: true,
+            connection_error_code: code,
+            connection_close_status: Status::new(StatusCode::QUIC_STATUS_ABORTED),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
+fn poll_stopped_pending_while_idle() {
+    let (h, mut s, mut ctx) = counting_stream();
+    let (wakes, waker) = counting_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+
+    // A completed data send is not a send-side terminal.
+    SendStream::<Bytes>::send_data(&mut s, Frame::Data(Bytes::from_static(b"d"))).unwrap();
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+    complete_send(&h, &mut ctx, false);
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+    assert!(matches!(
+        SendStream::<Bytes>::poll_ready(&mut s, &mut noop_cx()),
+        std::task::Poll::Ready(Ok(()))
+    ));
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+    assert_eq!(wakes.get(), 0);
+}
+
+#[test]
+fn poll_stopped_reports_peer_stop_sending() {
+    let (_h, mut s, mut ctx) = counting_stream();
+    let (wakes, waker) = counting_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+    stream_callback(&mut ctx, StreamEvent::PeerReceiveAborted { error_code: 42 }).unwrap();
+    assert_eq!(wakes.get(), 1, "STOP_SENDING wakes the stopped waiter");
+
+    for _ in 0..2 {
+        assert!(matches!(
+            SendStream::<Bytes>::poll_stopped(&mut s, &mut cx),
+            std::task::Poll::Ready(Ok(Some(42)))
+        ));
+    }
+    // The terminal wake is still queued for the writer.
+    match SendStream::<Bytes>::poll_ready(&mut s, &mut noop_cx()) {
+        std::task::Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code })) => {
+            assert_eq!(error_code, 42)
+        }
+        other => panic!("expected StreamTerminated{{42}}, got {other:?}"),
+    }
+}
+
+#[test]
+fn poll_stopped_is_ok_none_after_graceful_finish() {
+    let (h, mut s, mut ctx) = counting_stream();
+    let (wakes, waker) = counting_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    assert!(SendStream::<Bytes>::poll_finish(&mut s, &mut noop_cx()).is_pending());
+    assert_eq!(h.gracefuls.load(Relaxed), 1);
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+
+    stream_callback(
+        &mut ctx,
+        StreamEvent::SendShutdownComplete { graceful: true },
+    )
+    .unwrap();
+    assert_eq!(
+        wakes.get(),
+        1,
+        "graceful completion wakes the stopped waiter"
+    );
+    assert!(matches!(
+        SendStream::<Bytes>::poll_stopped(&mut s, &mut cx),
+        std::task::Poll::Ready(Ok(None))
+    ));
+
+    // A connection close after the acknowledged finish does not change it.
+    peer_application_close(&mut ctx, 9);
+    assert!(matches!(
+        SendStream::<Bytes>::poll_stopped(&mut s, &mut cx),
+        std::task::Poll::Ready(Ok(None))
+    ));
+}
+
+#[test]
+fn poll_stopped_does_not_consume_finish_completion() {
+    let (h, mut s, mut ctx) = counting_stream();
+    let mut cx = noop_cx();
+
+    assert!(SendStream::<Bytes>::poll_finish(&mut s, &mut cx).is_pending());
+    stream_callback(
+        &mut ctx,
+        StreamEvent::SendShutdownComplete { graceful: true },
+    )
+    .unwrap();
+    assert!(matches!(
+        SendStream::<Bytes>::poll_stopped(&mut s, &mut cx),
+        std::task::Poll::Ready(Ok(None))
+    ));
+    assert!(
+        matches!(
+            SendStream::<Bytes>::poll_finish(&mut s, &mut cx),
+            std::task::Poll::Ready(Ok(()))
+        ),
+        "the queued finish completion must survive an intervening poll_stopped"
+    );
+    assert_eq!(h.gracefuls.load(Relaxed), 1);
+}
+
+#[test]
+fn poll_stopped_is_ok_none_after_local_reset() {
+    let (h, mut s, _ctx) = counting_stream();
+    let (wakes, waker) = counting_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+    SendStream::<Bytes>::reset(&mut s, 5);
+    assert_eq!(h.resets.load(Relaxed), 1);
+    assert_eq!(wakes.get(), 1, "a local reset wakes the stopped waiter");
+    assert!(matches!(
+        SendStream::<Bytes>::poll_stopped(&mut s, &mut cx),
+        std::task::Poll::Ready(Ok(None))
+    ));
+}
+
+#[test]
+fn poll_stopped_reports_connection_shutdown_and_commits_it() {
+    let slot = new_conn_terminal_slot();
+    let h = CountingHandle::default();
+    let exec = Box::new(CountingExec::new(h, VecDeque::new()));
+    let (sctx, mut ctx) = test_send_ctx_with_conn(slot.clone());
+    let mut s = H3SendStream::with_exec(exec, sctx);
+    let (wakes, waker) = counting_waker();
+    let mut cx = std::task::Context::from_waker(&waker);
+
+    assert!(SendStream::<Bytes>::poll_stopped(&mut s, &mut cx).is_pending());
+    peer_application_close(&mut ctx, 9);
+    assert!(
+        wakes.get() >= 1,
+        "connection shutdown wakes the stopped waiter"
+    );
+    match SendStream::<Bytes>::poll_stopped(&mut s, &mut cx) {
+        std::task::Poll::Ready(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error: ConnectionErrorIncoming::ApplicationClose { error_code },
+        })) => assert_eq!(error_code, 9),
+        other => panic!("expected ApplicationClose{{9}}, got {other:?}"),
+    }
+    // Delivered through poll_stopped, so the cause is frozen.
+    record_conn_terminal(&slot, ConnectionTerminal::PeerApplication(7));
+    assert!(matches!(
+        crate::observe_terminal(&slot),
+        ConnectionErrorIncoming::ApplicationClose { error_code: 9 }
+    ));
+}
+
+#[test]
+fn poll_stopped_and_poll_ready_keep_separate_wakers() {
+    let (h, mut s, mut ctx) = counting_stream();
+    let (writer_wakes, writer_waker) = counting_waker();
+    let (stopped_wakes, stopped_waker) = counting_waker();
+
+    SendStream::<Bytes>::send_data(&mut s, Frame::Data(Bytes::from_static(b"d"))).unwrap();
+    assert!(
+        SendStream::<Bytes>::poll_ready(&mut s, &mut std::task::Context::from_waker(&writer_waker))
+            .is_pending()
+    );
+    // Registered after the writer, and must not replace its waker.
+    assert!(
+        SendStream::<Bytes>::poll_stopped(
+            &mut s,
+            &mut std::task::Context::from_waker(&stopped_waker)
+        )
+        .is_pending()
+    );
+
+    stream_callback(&mut ctx, StreamEvent::PeerReceiveAborted { error_code: 3 }).unwrap();
+    assert!(writer_wakes.get() >= 1, "the writer is woken");
+    assert_eq!(stopped_wakes.get(), 1, "the stopped waiter is woken");
+
+    assert!(matches!(
+        SendStream::<Bytes>::poll_stopped(&mut s, &mut noop_cx()),
+        std::task::Poll::Ready(Ok(Some(3)))
+    ));
+    assert!(matches!(
+        SendStream::<Bytes>::poll_ready(&mut s, &mut noop_cx()),
+        std::task::Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code: 3 }))
+    ));
+    complete_send(&h, &mut ctx, true);
+}
